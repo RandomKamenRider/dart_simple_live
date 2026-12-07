@@ -56,8 +56,9 @@ void main() {
     Get.reset();
   });
 
-  _TestRoomController createController(_TestLiveSite site, {int line = 0}) {
-    final controller = _TestRoomController(site)
+  _TestRoomController createController(_TestLiveSite site,
+      {int line = 0, String siteId = 'test'}) {
+    final controller = _TestRoomController(site, siteId: siteId)
       ..detail.value = _roomDetail(signature: 'old')
       ..liveStatus.value = true
       ..currentQuality = 0
@@ -85,6 +86,405 @@ void main() {
       controller.fakePlayer.position += const Duration(seconds: 1);
       await tester.pump(const Duration(seconds: 1));
     }
+  }
+
+  testWidgets('Douyu retries a backup while preparing newly signed URLs',
+      (tester) async {
+    final pendingDetail = Completer<LiveRoomDetail>();
+    final site = _TestLiveSite();
+    site.requestDetail = () => pendingDetail.future;
+    site.requestQualities = () async => [
+          _quality(name: 'Low', signature: 'new-low'),
+          _quality(signature: 'new-source'),
+        ];
+    final controller = createController(site, siteId: 'douyu');
+
+    await completePlayback(controller);
+
+    expect(site.detailRequests, 1);
+    expect(site.urlRequests, 0);
+    expect(controller.fakePlayer.selectedIndexes, [1]);
+    expect(controller.mediaErrorRetryCount, 1);
+
+    pendingDetail.complete(_roomDetail(signature: 'fresh-signature'));
+    await tester.pump();
+
+    expect(site.qualityDetails.single.data, 'fresh-signature');
+    expect(site.urlDetails.single.data, 'fresh-signature');
+    expect(site.urlQualities.single.data, 'new-source');
+    expect(controller.playUrls, _originalUrls);
+    expect(controller.detail.value!.data, 'old');
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.currentLineIndex, 1);
+
+    await completePlayback(controller);
+
+    expect(controller.fakePlayer.openedUris, [_refreshedUrls.first]);
+    expect(controller.fakePlayer.selectedIndexes, [1]);
+    expect(controller.playUrls, _refreshedUrls);
+    expect(controller.detail.value!.data, 'fresh-signature');
+    expect(controller.currentQuality, 1);
+    expect(controller.currentLineIndex, 0);
+    expect(controller.mediaErrorRetryCount, 2);
+    expect(site.detailRequests, 1);
+    expect(site.urlRequests, 1);
+  });
+
+  testWidgets('Douyu consumes the first fresh CDN then appends backups',
+      (tester) async {
+    const headers = {'Referer': 'https://fresh.example/room'};
+    final pendingUrls = Completer<LivePlayUrl>();
+    final backup = Completer<LivePlayUrl>();
+    final site = _TestLiveSite()
+      ..requestUrlUpdates = () async* {
+        yield await pendingUrls.future;
+        yield await backup.future;
+      };
+    final controller = createController(site, siteId: 'douyu');
+    await completePlayback(controller);
+    pendingUrls
+        .complete(LivePlayUrl(urls: [_refreshedUrls.first], headers: headers));
+    await tester.pump();
+
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.playHeaders, isNull);
+    await completePlayback(controller);
+    expect(controller.fakePlayer.openedUris, [_refreshedUrls.first]);
+    expect(controller.playHeaders, headers);
+    expect(
+        controller.fakePlayer.openedPlaylists.single.medias.single.httpHeaders,
+        headers);
+
+    backup.complete(LivePlayUrl(urls: _refreshedUrls, headers: headers));
+    await tester.pump();
+
+    expect(controller.playUrls, _refreshedUrls);
+    expect(controller.fakePlayer.native.addedMedias.single.uri,
+        _refreshedUrls.last);
+    expect(controller.fakePlayer.openedPlaylists, hasLength(1));
+    expect(controller.mediaErrorRetryCount, 2);
+  });
+
+  testWidgets('Douyu shares an in-flight refresh across all three attempts',
+      (tester) async {
+    final pendingDetail = Completer<LiveRoomDetail>();
+    final site = _TestLiveSite()..requestDetail = () => pendingDetail.future;
+    final controller = createController(site, siteId: 'douyu');
+
+    await completePlayback(controller);
+    final secondRetry = completePlayback(controller);
+    await tester.pump(const Duration(seconds: 1));
+    await secondRetry;
+    expect(controller.fakePlayer.selectedIndexes, [1, 0]);
+    expect(site.detailRequests, 1);
+
+    final thirdRetry = completePlayback(controller);
+    await tester.pump();
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.mediaErrorRetryCount, 3);
+    expect(site.detailRequests, 1);
+
+    pendingDetail.complete(_roomDetail());
+    await tester.pump();
+    await thirdRetry;
+
+    expect(controller.fakePlayer.openedUris, [_refreshedUrls.first]);
+    expect(site.detailRequests, 1);
+    expect(site.urlRequests, 1);
+    await completePlayback(controller);
+    expect(controller.fakePlayer.stopCalls, 1);
+    expect(controller.mediaErrorRetryCount, 3);
+    expect(controller.errorMsg.value, contains('手动刷新'));
+    expect(site.detailRequests, 1);
+  });
+
+  testWidgets('Douyu refresh failure preserves playback and bounded fallback',
+      (tester) async {
+    final site = _TestLiveSite()
+      ..requestDetail = () async => throw StateError('sign API unavailable');
+    final controller = createController(site, siteId: 'douyu');
+
+    await completePlayback(controller);
+    await tester.pump();
+    expect(controller.fakePlayer.selectedIndexes, [1]);
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.errorMsg.value, isEmpty);
+    expect(controller.liveStatus.value, isTrue);
+
+    final retry = completePlayback(controller);
+    await tester.pump(const Duration(seconds: 1));
+    await retry;
+    expect(site.detailRequests, 1);
+    expect(controller.fakePlayer.selectedIndexes, [1, 0]);
+
+    site.requestDetail = () async => _roomDetail();
+    await completePlayback(controller);
+    expect(site.detailRequests, 2);
+    expect(controller.fakePlayer.openedUris, [_refreshedUrls.first]);
+    expect(controller.mediaErrorRetryCount, 3);
+  });
+
+  testWidgets('Douyu preserves playback recovered while awaiting fresh URLs',
+      (tester) async {
+    final pendingUrls = Completer<LivePlayUrl>();
+    final site = _TestLiveSite()..requestUrls = () => pendingUrls.future;
+    final controller = createController(site, siteId: 'douyu');
+    await completePlayback(controller);
+    controller.mediaErrorRetryCount = 2;
+    final retry = completePlayback(controller);
+    await tester.pump();
+
+    controller.fakePlayer.completed = false;
+    controller.fakePlayer.position = const Duration(seconds: 2);
+    pendingUrls.complete(LivePlayUrl(urls: _refreshedUrls));
+    await tester.pump();
+    await retry;
+
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.playUrls, _originalUrls);
+    expect(controller.fakePlayer.position, const Duration(seconds: 2));
+    expect(controller.mediaErrorRetryCount, 3);
+    expect(controller.fakePlayer.stopCalls, 0);
+  });
+
+  testWidgets('Douyu retry wait preserves a backup that has resumed',
+      (tester) async {
+    final pendingUrls = Completer<LivePlayUrl>();
+    final site = _TestLiveSite()..requestUrls = () => pendingUrls.future;
+    final controller = createController(site, siteId: 'douyu');
+    await completePlayback(controller);
+    final retry = completePlayback(controller);
+    controller.fakePlayer.completed = false;
+    controller.fakePlayer.position = const Duration(seconds: 3);
+    pendingUrls.complete(LivePlayUrl(urls: _refreshedUrls));
+    await tester.pump(const Duration(seconds: 1));
+    await retry;
+
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.fakePlayer.selectedIndexes, [1]);
+    expect(controller.playUrls, _originalUrls);
+    expect(controller.mediaErrorRetryCount, 2);
+  });
+
+  testWidgets('Douyu refresh timeout ignores a late room signature',
+      (tester) async {
+    final pendingDetail = Completer<LiveRoomDetail>();
+    final site = _TestLiveSite()..requestDetail = () => pendingDetail.future;
+    final controller = createController(site, siteId: 'douyu');
+    await completePlayback(controller);
+    await tester.pump(const Duration(seconds: 12));
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.errorMsg.value, isEmpty);
+
+    site.requestDetail = () async => _roomDetail();
+    controller.mediaErrorRetryCount = 2;
+    await completePlayback(controller);
+    pendingDetail.complete(_roomDetail(signature: 'late'));
+    await tester.pump();
+
+    expect(site.detailRequests, 2);
+    expect(site.urlRequests, 1);
+    expect(controller.detail.value!.data, 'new');
+    expect(controller.fakePlayer.openedUris, [_refreshedUrls.last]);
+  });
+
+  for (final action in [
+    'selection',
+    'refresh',
+    'quality',
+    'room',
+    'background',
+    'resume',
+    'close',
+    'cap'
+  ]) {
+    testWidgets('Douyu discards a late URL after $action', (tester) async {
+      final pendingUrls = Completer<LivePlayUrl>();
+      final site = _TestLiveSite()..requestUrls = () => pendingUrls.future;
+      final controller = createController(site, siteId: 'douyu');
+      await completePlayback(controller);
+      await tester.pump();
+      expect(site.urlRequests, 1);
+
+      switch (action) {
+        case 'selection':
+          await controller.changePlayLine(0);
+        case 'refresh':
+          site.requestUrls = () async => LivePlayUrl(urls: _refreshedUrls);
+          await controller.getPlayUrl();
+        case 'quality':
+          site.requestQualities = () async => [_quality(name: 'Low')];
+          site.requestUrls = () async => LivePlayUrl(urls: _refreshedUrls);
+          await controller.getPlayQualites();
+        case 'room':
+          controller.rxRoomId.value = 'another-room';
+        case 'background':
+          controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+        case 'resume':
+          controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+          controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        case 'close':
+          controller.onDelete();
+        case 'cap':
+          controller.mediaErrorRetryCount = 3;
+          await completePlayback(controller);
+      }
+      pendingUrls.complete(
+          LivePlayUrl(urls: ['https://stream.example/stale-prefetch.flv']));
+      await tester.pump();
+
+      final replaced = action == 'refresh' || action == 'quality';
+      expect(controller.fakePlayer.openedUris,
+          replaced ? [_refreshedUrls.first] : isEmpty);
+      expect(controller.playUrls, replaced ? _refreshedUrls : _originalUrls);
+      if (action == 'selection') {
+        expect(controller.fakePlayer.selectedIndexes, [1, 0]);
+        expect(site.detailRequests, 1);
+      }
+      if (action == 'cap') {
+        expect(controller.fakePlayer.stopCalls, 1);
+        expect(controller.errorMsg.value, contains('手动刷新'));
+      }
+    });
+  }
+
+  testWidgets('Douyu native advancement prefetches without reopening playback',
+      (tester) async {
+    final site = _TestLiveSite();
+    final controller = createController(site, siteId: 'douyu');
+    controller.fakePlayer.currentPlaylist =
+        Playlist(_originalUrls.map(Media.new).toList(), index: 1);
+
+    controller.syncPlayLine();
+    await tester.pump();
+    expect(site.detailRequests, 1);
+    expect(site.urlRequests, 1);
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.fakePlayer.selectedIndexes, isEmpty);
+    expect(controller.currentLineIndex, 1);
+    expect(controller.mediaErrorRetryCount, 0);
+
+    await completePlayback(controller);
+    expect(controller.fakePlayer.openedUris, [_refreshedUrls.first]);
+    expect(controller.mediaErrorRetryCount, 1);
+  });
+
+  testWidgets('Douyu manual selection never starts a background URL refresh',
+      (tester) async {
+    final site = _TestLiveSite();
+    final controller = createController(site, siteId: 'douyu');
+    await controller.changePlayLine(1);
+    controller.syncPlayLine();
+    await tester.pump();
+    expect(site.detailRequests, 0);
+    expect(site.urlRequests, 0);
+  });
+
+  testWidgets('Douyu next native failover uses prepared URLs immediately',
+      (tester) async {
+    final site = _TestLiveSite();
+    final controller = createController(site, siteId: 'douyu');
+    final urls = [..._originalUrls, 'https://stream.example/third.flv'];
+    controller.playUrls.assignAll(urls);
+    controller.fakePlayer.currentPlaylist =
+        Playlist(urls.map(Media.new).toList(), index: 1);
+    controller.syncPlayLine();
+    await tester.pump();
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(site.detailRequests, 1);
+
+    controller.fakePlayer.currentPlaylist =
+        Playlist(urls.map(Media.new).toList(), index: 2);
+    controller.syncPlayLine();
+    await tester.pump();
+
+    expect(controller.fakePlayer.openedUris, [_refreshedUrls.first]);
+    expect(controller.playUrls, _refreshedUrls);
+    expect(controller.mediaErrorRetryCount, 1);
+    expect(site.detailRequests, 1);
+    expect(site.urlRequests, 1);
+  });
+
+  testWidgets('Douyu warnings and silent buffering never start URL refresh',
+      (tester) async {
+    final site = _TestLiveSite();
+    final controller = createController(site, siteId: 'douyu');
+    final warning = controller.mediaError('nonfatal network warning');
+    await advancePlayback(tester, controller, 5);
+    await warning;
+    controller.fakePlayer.buffering = true;
+    controller.onBufferingChanged(true);
+    await tester.pump(const Duration(minutes: 4));
+
+    expect(site.detailRequests, 0);
+    expect(site.urlRequests, 0);
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(controller.fakePlayer.selectedIndexes, isEmpty);
+    expect(controller.mediaErrorRetryCount, 0);
+  });
+
+  testWidgets('Douyu confirmed stalled error starts one background refresh',
+      (tester) async {
+    final site = _TestLiveSite();
+    final controller = createController(site, siteId: 'douyu');
+    final failure = controller.mediaError('connection failed');
+    await tester.pump(const Duration(seconds: 4));
+    expect(site.detailRequests, 0);
+    await tester.pump(const Duration(seconds: 1));
+    await failure;
+    expect(site.detailRequests, 1);
+    expect(controller.mediaErrorRetryCount, 1);
+  });
+
+  testWidgets('Douyu prepared URLs expire without interrupting a healthy line',
+      (tester) async {
+    final site = _TestLiveSite();
+    final controller = createController(site, siteId: 'douyu');
+    await completePlayback(controller);
+    await tester.pump();
+    await advancePlayback(tester, controller, 10);
+    expect(controller.mediaErrorRetryCount, 0);
+    await tester.pump(const Duration(minutes: 1));
+
+    expect(controller.fakePlayer.openedUris, isEmpty);
+    expect(site.detailRequests, 1);
+    expect(controller.playUrls, _originalUrls);
+
+    await completePlayback(controller);
+    await tester.pump();
+    expect(site.detailRequests, 2);
+    expect(controller.fakePlayer.selectedIndexes, [1, 0]);
+    expect(controller.fakePlayer.openedUris, isEmpty);
+  });
+
+  testWidgets('Douyu with a single URL still retries while prefetching',
+      (tester) async {
+    final pendingDetail = Completer<LiveRoomDetail>();
+    final site = _TestLiveSite()..requestDetail = () => pendingDetail.future;
+    final controller = createController(site, siteId: 'douyu');
+    controller.playUrls.assignAll([_originalUrls.first]);
+    controller.fakePlayer.currentPlaylist =
+        Playlist([Media(_originalUrls.first)]);
+    await completePlayback(controller);
+    expect(controller.fakePlayer.selectedIndexes, [0]);
+    expect(site.detailRequests, 1);
+    pendingDetail.complete(_roomDetail());
+    await tester.pump();
+  });
+
+  for (final siteId in ['bilibili', 'huya', 'douyin']) {
+    testWidgets('$siteId retains its existing playlist retry behavior',
+        (tester) async {
+      final site = _TestLiveSite();
+      final controller = createController(site, siteId: siteId);
+      await completePlayback(controller);
+      await tester.pump();
+      expect(controller.fakePlayer.selectedIndexes, [0]);
+      expect(controller.fakePlayer.openedUris, isEmpty);
+      expect(site.detailRequests, 0);
+      expect(site.urlRequests, 0);
+      expect(controller.mediaErrorRetryCount, 1);
+    });
   }
 
   testWidgets('refresh keeps current lines and ignores old media events',
@@ -1848,9 +2248,9 @@ class _TestLiveSite extends LiveSite {
 }
 
 class _TestRoomController extends LiveRoomController {
-  _TestRoomController(LiveSite liveSite)
+  _TestRoomController(LiveSite liveSite, {String siteId = 'test'})
       : super(
-          pSite: Site(id: 'test', liveSite: liveSite, logo: '', name: 'Test'),
+          pSite: Site(id: siteId, liveSite: liveSite, logo: '', name: 'Test'),
           pRoomId: 'test-room',
         );
 

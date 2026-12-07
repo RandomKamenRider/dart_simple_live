@@ -74,6 +74,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   RxList<String> playUrls = RxList<String>();
   int _playUrlRevision = 0;
   int _playUrlLookupToken = 0;
+  _DouyuPlaybackRefresh? _douyuPlaybackRefresh;
+  static const _douyuRefreshTimeout = Duration(seconds: 12);
+  // A local cache lifetime, not an estimate of Douyu's actual token expiry.
+  // Never reuse a prepared URL several minutes after a healthy backup recovers.
+  static const _douyuPreparedUrlMaxAge = Duration(minutes: 1);
 
   Map<String, String>? playHeaders;
 
@@ -143,7 +148,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     });
   }
 
-  void syncPlayLine() {
+  void syncPlayLine({bool recoverNativeFailover = true}) {
     if (isClosed || isBackground || _isChangingStream) {
       return;
     }
@@ -157,6 +162,23 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       currentLineIndex = playlist.index;
       currentLineInfo.value = "线路${currentLineIndex + 1}";
       _playbackStabilityInterrupted = true;
+      if (_playbackRecoveryStopped ||
+          mediaErrorRetryCount >= _maxPlaybackRetries) {
+        return;
+      }
+      // mpv may advance to a backup without emitting completed. Prepare fresh
+      // signed URLs without disturbing the connection it has just selected.
+      final refresh = _douyuPlaybackRefresh;
+      if (recoverNativeFailover &&
+          refresh != null &&
+          refresh.playUrl != null &&
+          _isDouyuPlaybackRefreshCurrent(refresh)) {
+        // A later native failover is another switch boundary. Use the ready
+        // list here instead of letting mpv exhaust the remaining expired URLs.
+        unawaited(_recoverPlayback(error: "斗鱼原生播放列表再次切线"));
+      } else {
+        _startDouyuPlaybackRefresh();
+      }
     }
   }
 
@@ -195,6 +217,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   void _resetPlaybackRecovery() {
+    _cancelDouyuPlaybackRefresh();
     _cancelPlaybackRecovery();
     _playbackRecoveryStopped = false;
     mediaErrorRetryCount = 0;
@@ -716,6 +739,191 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         !_playbackRecoveryStopped;
   }
 
+  void _cancelDouyuPlaybackRefresh() {
+    final refresh = _douyuPlaybackRefresh;
+    _douyuPlaybackRefresh = null;
+    if (refresh != null) {
+      refresh.cancelled = true;
+      refresh.expiryTimer?.cancel();
+      final updates = refresh.updates;
+      if (updates != null) {
+        unawaited(updates.cancel());
+      }
+    }
+  }
+
+  bool _isDouyuPlaybackRefreshCurrent(_DouyuPlaybackRefresh refresh) {
+    return identical(refresh, _douyuPlaybackRefresh) &&
+        !refresh.cancelled &&
+        site.id == Constant.kDouyu &&
+        roomId == refresh.roomId &&
+        currentQualityInfo.value == refresh.qualityName &&
+        _isPlayUrlLookupCurrent(refresh.lookupToken, refresh.revision);
+  }
+
+  void _startDouyuPlaybackRefresh() {
+    if (site.id != Constant.kDouyu ||
+        isBackground ||
+        isClosed ||
+        _playbackRecoveryStopped ||
+        !liveStatus.value ||
+        detail.value == null ||
+        currentQuality < 0 ||
+        currentQuality >= qualites.length ||
+        _douyuPlaybackRefresh != null) {
+      return;
+    }
+    // Stop appending backups signed with the old room data. Ordinary retries
+    // keep this independent lookup alive; manual changes invalidate it.
+    final refresh = _DouyuPlaybackRefresh(
+      roomId: roomId,
+      qualityName: currentQualityInfo.value,
+      lookupToken: ++_playUrlLookupToken,
+      revision: _playUrlRevision,
+    );
+    _douyuPlaybackRefresh = refresh;
+    Log.d("斗鱼开始后台更新播放地址，保留当前连接");
+    refresh.ready = _prepareDouyuPlaybackRefresh(refresh);
+  }
+
+  Future<void> _prepareDouyuPlaybackRefresh(
+      _DouyuPlaybackRefresh refresh) async {
+    try {
+      await _fetchDouyuPlaybackRefresh(refresh).timeout(_douyuRefreshTimeout);
+    } catch (failure) {
+      if (_isDouyuPlaybackRefreshCurrent(refresh)) {
+        Log.d("斗鱼后台更新播放地址失败，沿用有限重试：$failure");
+      }
+      refresh.cancelled = true;
+      final updates = refresh.updates;
+      if (updates != null) {
+        unawaited(updates.cancel());
+      }
+    }
+  }
+
+  Future<void> _fetchDouyuPlaybackRefresh(_DouyuPlaybackRefresh refresh) async {
+    final liveSite = site.liveSite;
+    // DouyuSign is stored in detail.data. Refresh it before requesting URLs;
+    // requesting more CDNs with the old detail can reuse an expired signature.
+    final roomDetail = await liveSite.getRoomDetail(roomId: refresh.roomId);
+    if (!_isDouyuPlaybackRefreshCurrent(refresh)) {
+      return;
+    }
+    if (!roomDetail.status && !roomDetail.isRecord) {
+      throw StateError("斗鱼房间当前未开播");
+    }
+    final qualities = await liveSite.getPlayQualites(detail: roomDetail);
+    if (!_isDouyuPlaybackRefreshCurrent(refresh)) {
+      return;
+    }
+    if (qualities.isEmpty) {
+      throw StateError("无法读取斗鱼播放清晰度");
+    }
+    var qualityIndex =
+        qualities.indexWhere((item) => item.quality == refresh.qualityName);
+    if (qualityIndex < 0) {
+      final level = await getQualityLevel();
+      if (!_isDouyuPlaybackRefreshCurrent(refresh)) {
+        return;
+      }
+      qualityIndex = level == 2
+          ? 0
+          : level == 0
+              ? qualities.length - 1
+              : qualities.length ~/ 2;
+    }
+    final updates = StreamIterator(liveSite.getPlayUrlUpdates(
+      detail: roomDetail,
+      quality: qualities[qualityIndex],
+    ));
+    refresh.updates = updates;
+    if (!await updates.moveNext()) {
+      throw StateError("无法读取斗鱼播放地址");
+    }
+    if (!_isDouyuPlaybackRefreshCurrent(refresh)) {
+      return;
+    }
+    final playUrl = updates.current;
+    if (playUrl.urls.isEmpty) {
+      throw StateError("无法读取斗鱼播放地址");
+    }
+    refresh.detail = roomDetail;
+    refresh.qualities = qualities;
+    refresh.qualityIndex = qualityIndex;
+    refresh.playUrl = LivePlayUrl(
+      urls: List.of(playUrl.urls),
+      headers: playUrl.headers == null ? null : Map.of(playUrl.headers!),
+    );
+    refresh.expiryTimer = Timer(_douyuPreparedUrlMaxAge, () {
+      if (identical(refresh, _douyuPlaybackRefresh)) {
+        _cancelDouyuPlaybackRefresh();
+      }
+    });
+    Log.d("斗鱼新播放地址已就绪，等待下一次明确断流后使用");
+  }
+
+  Future<bool> _useDouyuPlaybackRefresh(int generation,
+      {bool waitForReady = false}) async {
+    final refresh = _douyuPlaybackRefresh;
+    if (refresh == null || !_isDouyuPlaybackRefreshCurrent(refresh)) {
+      return false;
+    }
+    final position = player.state.position;
+    final lineIndex = player.state.playlist.index;
+    if (waitForReady) {
+      await refresh.ready;
+    }
+    if (!_isStreamOperationCurrent(generation)) {
+      return false;
+    }
+    if (waitForReady && _hasPlaybackResumed(position, lineIndex)) {
+      Log.d("等待斗鱼新地址期间播放已恢复，保留当前连接");
+      return true;
+    }
+    if (!_isDouyuPlaybackRefreshCurrent(refresh) || refresh.playUrl == null) {
+      return false;
+    }
+    // The lookup only prepares data. Only a confirmed playback failure is
+    // allowed to install it, so a healthy backup never gets reopened on arrival.
+    _douyuPlaybackRefresh = null;
+    refresh.expiryTimer?.cancel();
+    final lookupToken = ++_playUrlLookupToken;
+    final revision = ++_playUrlRevision;
+    final playUrl = refresh.playUrl!;
+    detail.value = refresh.detail;
+    online.value = refresh.detail!.online;
+    qualites.value = refresh.qualities!;
+    currentQuality = refresh.qualityIndex;
+    currentQualityInfo.value = qualites[currentQuality].quality;
+    playUrls.value = List.of(playUrl.urls);
+    playHeaders = playUrl.headers;
+    currentLineIndex = 0;
+    var fetchingBackups = false;
+    try {
+      Log.d("斗鱼断流后使用后台准备的新地址，重试次数：$mediaErrorRetryCount");
+      await initPlaylist(operationGeneration: generation);
+      if (_isPlayUrlLookupCurrent(lookupToken, revision)) {
+        fetchingBackups = true;
+        unawaited(
+            _appendPlayUrlUpdates(refresh.updates!, lookupToken, revision));
+      }
+      return true;
+    } finally {
+      if (!fetchingBackups) {
+        unawaited(refresh.updates!.cancel());
+      }
+    }
+  }
+
+  bool _hasPlaybackResumed(Duration position, int lineIndex) {
+    final state = player.state;
+    return state.playing &&
+        !state.completed &&
+        _matchesPlayUrls(state.playlist) &&
+        (state.position > position || state.playlist.index != lineIndex);
+  }
+
   Future<void> changePlayLine(int index, {int? operationGeneration}) async {
     if (index < 0 || index >= playUrls.length) {
       return;
@@ -905,7 +1113,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       return;
     }
     _cancelPlaybackErrorCheck();
-    syncPlayLine();
+    syncPlayLine(recoverNativeFailover: false);
+    final failurePosition = player.state.position;
+    final failureLineIndex = player.state.playlist.index;
     final generation = ++_streamOperationGeneration;
     _mediaRecoveryGeneration = generation;
     try {
@@ -917,6 +1127,20 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         mediaErrorRetryCount += 1;
         Log.d("直播流断开，重试次数：$mediaErrorRetryCount，原因：${error ?? '播放结束'}");
         try {
+          if (site.id == Constant.kDouyu) {
+            // A lookup started by an earlier failure may already have a fresh
+            // first CDN. Consume it before retrying another expired entry.
+            if (await _useDouyuPlaybackRefresh(generation)) {
+              return;
+            }
+            if (!_isStreamOperationCurrent(generation)) {
+              return;
+            }
+            if (_hasPlaybackResumed(failurePosition, failureLineIndex)) {
+              return;
+            }
+            _startDouyuPlaybackRefresh();
+          }
           if (mediaErrorRetryCount == 2) {
             final position = player.state.position;
             final lineIndex = player.state.playlist.index;
@@ -939,9 +1163,24 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
           if (!_isStreamOperationCurrent(generation)) {
             return;
           }
+          if (site.id == Constant.kDouyu &&
+              _hasPlaybackResumed(failurePosition, failureLineIndex)) {
+            return;
+          }
+          if (site.id == Constant.kDouyu &&
+              await _useDouyuPlaybackRefresh(generation,
+                  waitForReady: mediaErrorRetryCount >= 3)) {
+            return;
+          }
+          if (!_isStreamOperationCurrent(generation)) {
+            return;
+          }
           if (mediaErrorRetryCount <= 2 &&
               currentLineIndex >= 0 &&
               currentLineIndex < playUrls.length) {
+            if (site.id == Constant.kDouyu) {
+              currentLineIndex = (currentLineIndex + 1) % playUrls.length;
+            }
             await _jumpToPlayLine(generation);
           } else {
             await _refreshPlaybackData(generation, preserveLine: true);
@@ -977,6 +1216,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
     // 先锁定，避免 stop 产生的结束或错误事件再次启动恢复。
     _playbackRecoveryStopped = true;
+    _cancelDouyuPlaybackRefresh();
     _resumeStreamPending = false;
     _cancelPlaybackRecovery();
     _pendingPlaybackFailureGeneration = null;
@@ -994,6 +1234,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   Future<void> _refreshPlaybackData(int generation,
       {bool preserveLine = false}) async {
+    _cancelDouyuPlaybackRefresh();
     final refreshedDetail = await site.liveSite.getRoomDetail(roomId: roomId);
     if (!_isStreamOperationCurrent(generation)) {
       return;
@@ -1598,6 +1839,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
 
     _playUrlLookupToken += 1;
+    _cancelDouyuPlaybackRefresh();
     _cancelPlaybackRecovery();
     final generation = ++_streamOperationGeneration;
     _streamLoadGeneration = generation;
@@ -1641,6 +1883,7 @@ $_loadErrorStackTrace''');
 
     if (state == AppLifecycleState.paused) {
       _playUrlLookupToken += 1;
+      _cancelDouyuPlaybackRefresh();
       Log.d("进入后台");
       //进入后台，关闭弹幕
       danmakuController?.clear();
@@ -1794,6 +2037,7 @@ $_loadErrorStackTrace''');
   @override
   void onClose() {
     _playUrlLookupToken += 1;
+    _cancelDouyuPlaybackRefresh();
     WidgetsBinding.instance.removeObserver(this);
     scrollController.removeListener(scrollListener);
     autoExitTimer?.cancel();
@@ -1811,4 +2055,26 @@ $_loadErrorStackTrace''');
     _liveDurationTimer?.cancel(); // 页面关闭时取消定时器
     super.onClose();
   }
+}
+
+class _DouyuPlaybackRefresh {
+  _DouyuPlaybackRefresh({
+    required this.roomId,
+    required this.qualityName,
+    required this.lookupToken,
+    required this.revision,
+  });
+
+  final String roomId;
+  final String qualityName;
+  final int lookupToken;
+  final int revision;
+  bool cancelled = false;
+  Timer? expiryTimer;
+  Future<void>? ready;
+  StreamIterator<LivePlayUrl>? updates;
+  LiveRoomDetail? detail;
+  List<LivePlayQuality>? qualities;
+  int qualityIndex = 0;
+  LivePlayUrl? playUrl;
 }
